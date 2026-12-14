@@ -2,12 +2,20 @@ import os
 import streamlit as st
 
 from workflow import (
-    LearnerProfile,
+    StudentProfile,
     WorkflowContext,
+    ask_tutor_followup,
     export_markdown,
+    fetch_available_groq_models,
     refine_existing_context,
     run_study_pack_workflow,
 )
+
+DEFAULT_FALLBACK_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
 
 
 def get_api_key() -> str | None:
@@ -16,50 +24,104 @@ def get_api_key() -> str | None:
     return os.environ.get("GROQ_API_KEY")
 
 
-st.set_page_config(page_title="Agentic AI Study Pack Generator", page_icon="🧠", layout="wide")
-st.title("🧠 Multi-Stage AI Study Pack Generator (Groq)")
-st.caption("5-Stage Agentic Pipeline: Planning → Content Generation → Assessment → Quality Review → Refinement")
+@st.cache_data(ttl=600, show_spinner=False)
+def load_models_cached(api_key: str) -> list[str]:
+    fetched = fetch_available_groq_models(api_key)
+    return fetched or DEFAULT_FALLBACK_MODELS
+
+
+st.set_page_config(page_title="Personal AI Study Mentor", page_icon="🎓", layout="wide")
+st.title("🎓 Personal AI Study Mentor")
+st.caption("First understands you → Gives plain-English definitions & analogies → Explains step by step → Quizzes & tutors you")
 
 with st.sidebar:
-    st.header("Pipeline Configuration")
-    model_name = st.selectbox(
-        "Groq Model",
-        options=[
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "openai/gpt-oss-120b",
-        ],
-        index=0,
-    )
-    level = st.selectbox("Learner Level", ["Beginner", "Intermediate", "Advanced"], index=1)
-    goal = st.selectbox("Study Goal", ["Exam Prep", "Deep Mastery", "Quick Revision"], index=0)
+    st.header("API & Model Setup")
+    manual_api_key = st.text_input("Groq API Key (if not in Secrets)", type="password")
+    api_key = manual_api_key.strip() or get_api_key()
+
+    available_models = DEFAULT_FALLBACK_MODELS
+    if api_key:
+        try:
+            available_models = load_models_cached(api_key)
+        except Exception:
+            available_models = DEFAULT_FALLBACK_MODELS
+
+    model_name = st.selectbox("Active Groq Model", options=available_models, index=0)
+
+    st.divider()
+    st.header("Pack Size")
     num_flashcards = st.slider("Flashcards", min_value=3, max_value=15, value=6)
     num_questions = st.slider("Quiz Questions", min_value=2, max_value=10, value=5)
 
-    st.divider()
-    manual_api_key = st.text_input("Groq API Key (if not in Secrets)", type="password")
+# ==========================================
+# STEP 1: GET TO KNOW THE STUDENT FIRST
+# ==========================================
+st.subheader("Step 1: Tell Me About Yourself (So I Teach at Your Pace)")
+col_u1, col_u2, col_u3 = st.columns(3)
+with col_u1:
+    student_name = st.text_input("Your Name", value="Student")
+    background = st.selectbox(
+        "Your Background",
+        [
+            "High School / College Student",
+            "Computer Science / Engineering Undergrad",
+            "Medical / Life Sciences Student",
+            "Business / Non-Technical Learner",
+            "Self-Learner / Curious Explorer",
+        ],
+    )
+with col_u2:
+    prior_knowledge = st.selectbox(
+        "How much do you already know about this topic?",
+        [
+            "Complete Beginner (Start from zero)",
+            "Know the Basics (Need clear intuition & examples)",
+            "Intermediate (Ready for deeper details)",
+        ],
+    )
+    goal = st.selectbox("Your Goal Right Now", ["Understand from Scratch", "Exam Prep", "Quick Revision"])
+with col_u3:
+    teaching_style = st.selectbox(
+        "How should I explain things?",
+        [
+            "Everyday Analogies & Simple English",
+            "Step-by-Step Textbook Clarity",
+            "Exam-Focused & Concise",
+        ],
+    )
+    specific_struggle = st.text_input(
+        "Anything specific confusing you? (Optional)",
+        placeholder="e.g., I don't get why backpropagation needs the chain rule",
+    )
 
-api_key = manual_api_key.strip() or get_api_key()
-
+# ==========================================
+# STEP 2: PASTE TOPIC OR NOTES
+# ==========================================
+st.subheader("Step 2: Paste Your Topic, Lecture Notes, or Chapter")
 source_notes = st.text_area(
-    "Paste Lecture Notes, Article, or Textbook Chapter",
-    height=220,
-    placeholder="Paste your raw study material here...",
+    "Study Material",
+    height=180,
+    placeholder="Paste your lecture notes, textbook excerpt, or write a topic + key points you want explained...",
+    label_visibility="collapsed",
 )
 
-if st.button("Run 5-Stage Study Pack Workflow", type="primary"):
+if st.button("Build My Personalized Study Lesson", type="primary"):
     if not api_key:
         st.error("Missing `GROQ_API_KEY`. Add it in Streamlit Secrets or the sidebar.")
-    elif len(source_notes.strip()) < 40:
-        st.warning("Please provide at least a short paragraph of study material.")
+    elif len(source_notes.strip()) < 25:
+        st.warning("Please enter at least a topic description or paragraph of notes.")
     else:
-        profile = LearnerProfile(
-            level=level,
+        profile = StudentProfile(
+            student_name=student_name.strip() or "Student",
+            background=background,
+            prior_knowledge=prior_knowledge,
+            teaching_style=teaching_style,
+            specific_struggle=specific_struggle.strip(),
             goal=goal,
             num_flashcards=num_flashcards,
             num_questions=num_questions,
         )
-        with st.status("Executing 5-Stage AI Workflow on Groq...", expanded=True) as status:
+        with st.status("Preparing your personalized lesson...", expanded=True) as status:
             try:
                 ctx = run_study_pack_workflow(
                     api_key=api_key,
@@ -69,57 +131,71 @@ if st.button("Run 5-Stage Study Pack Workflow", type="primary"):
                     on_progress=status.write,
                 )
                 st.session_state["workflow_ctx"] = ctx
-                status.update(label="Workflow Complete! Study Pack Ready.", state="complete", expanded=False)
+                st.session_state["tutor_chat"] = []
+                status.update(label="Your personalized study pack is ready!", state="complete", expanded=False)
             except Exception as exc:
-                status.update(label="Workflow Halted", state="error", expanded=True)
-                st.error(f"Critical pipeline failure: {exc}")
+                status.update(label="Could not complete lesson", state="error", expanded=True)
+                st.error(f"Error: {exc}")
 
+# ==========================================
+# STEP 3: PROGRESSIVE LESSON & TUTOR CHAT
+# ==========================================
 if "workflow_ctx" in st.session_state:
     ctx: WorkflowContext = st.session_state["workflow_ctx"]
     pack = ctx.final_pack
     assert pack is not None
 
     st.divider()
-    header_col, dl_col1, dl_col2 = st.columns([3, 1, 1])
-    with header_col:
-        st.subheader(f"{pack.topic_title} ({pack.estimated_study_minutes} min study session)")
-    with dl_col1:
+    top_left, top_right = st.columns([4, 1])
+    with top_left:
+        st.header(pack.topic_title)
+        st.write(pack.welcome_note)
+        st.info(f"**Why This Matters:** {pack.big_picture_hook}")
+    with top_right:
         st.download_button(
-            "Download Markdown",
+            "Download Lesson (.md)",
             data=export_markdown(pack),
-            file_name="study_pack.md",
+            file_name="personalized_study_pack.md",
             mime="text/markdown",
             use_container_width=True,
         )
-    with dl_col2:
-        st.download_button(
-            "Download Full State JSON",
-            data=ctx.model_dump_json(indent=2),
-            file_name="workflow_context.json",
-            mime="application/json",
-            use_container_width=True,
-        )
 
-    tab_notes, tab_cards, tab_quiz, tab_pipeline, tab_refine = st.tabs([
-        "📝 Study Notes",
+    tab_learn, tab_cheat, tab_cards, tab_quiz, tab_tutor = st.tabs([
+        "📖 Step-by-Step Explanations",
+        "📋 Quick Cheat-Sheet",
         "🃏 Flashcards",
         "✅ Practice Quiz",
-        "🔍 Workflow Trace & Audit",
-        "✨ Refine Output",
+        "💬 Ask Your Tutor",
     ])
 
-    with tab_notes:
-        st.markdown("**Learning Objectives**")
+    with tab_learn:
+        st.markdown("**What You Will Master:**")
         for obj in pack.learning_objectives:
             st.markdown(f"- {obj}")
         st.divider()
-        st.markdown(pack.structured_notes_markdown)
+
+        for idx, lesson in enumerate(pack.concept_lessons, 1):
+            st.subheader(f"{idx}. {lesson.concept_name}")
+            st.success(f"**Basic Definition:** {lesson.basic_definition}")
+            st.info(f"**Everyday Analogy:** {lesson.everyday_analogy}")
+
+            st.markdown("**Step-by-Step Explanation:**")
+            for s_idx, step in enumerate(lesson.step_by_step_explanation, 1):
+                st.markdown(f"{s_idx}. {step}")
+
+            with st.expander("See Worked Example & Common Mistake"):
+                st.markdown(f"**Worked Example:** {lesson.worked_example}")
+                st.warning(f"**Common Mistake to Avoid:** {lesson.common_mistake}")
+            st.divider()
+
+    with tab_cheat:
+        st.markdown(pack.quick_summary_table_markdown)
 
     with tab_cards:
         for i, card in enumerate(pack.flashcards, 1):
             with st.expander(f"Card {i} • [{card.concept_tag}] {card.question}"):
                 st.markdown(f"**Answer:** {card.answer}")
-                st.info(f"💡 **Memory Hook:** {card.memory_hook}")
+                st.caption(f"Memory Hook: {card.memory_hook}")
 
     with tab_quiz:
         for i, q in enumerate(pack.quiz, 1):
@@ -130,58 +206,55 @@ if "workflow_ctx" in st.session_state:
                 key=f"q_choice_{i}",
                 label_visibility="collapsed",
             )
-            with st.expander("Reveal Answer & Explanation"):
+            with st.expander("Check Answer & Why"):
                 st.success(f"**Correct Answer:** {q.correct_answer}")
                 st.write(q.explanation)
             st.divider()
 
-        st.markdown("### Open-Ended Synthesis Prompts")
-        for prompt_item in pack.open_ended_prompts:
+        st.markdown("### Teach It Back (Self-Check Prompts)")
+        for prompt_item in pack.self_check_prompts:
             st.markdown(f"- {prompt_item}")
 
-    with tab_pipeline:
-        if ctx.review:
-            m1, m2 = st.columns(2)
-            m1.metric("Grounding Score", f"{ctx.review.grounding_score}/10")
-            m2.metric("Calibration Score", f"{ctx.review.calibration_score}/10")
-            if ctx.review.issues_found:
-                st.markdown("**Issues Caught by Stage 4 Reviewer:**")
-                for issue in ctx.review.issues_found:
-                    st.markdown(f"- {issue}")
-        if ctx.errors:
-            st.warning(f"Non-fatal stage warnings: {ctx.errors}")
+    with tab_tutor:
+        st.write("Still confused about any part? Ask a follow-up question or reshape the whole lesson.")
 
-        st.markdown("**Stage 5 Refinement Changelog:**")
-        for change in pack.refinement_changelog:
-            st.markdown(f"- {change}")
-
-        with st.expander("Inspect Stage 1 Curriculum Plan"):
-            st.json(ctx.plan.model_dump() if ctx.plan else {})
-
-        with st.expander("Execution Logs"):
-            for log in ctx.stage_logs:
-                st.text(log)
-
-    with tab_refine:
-        st.write("Run Stage 5 again with targeted instructions while preserving prior stage context:")
-        custom_instruction = st.text_input(
-            "Refinement Instruction",
-            placeholder="e.g., Make the flashcards harder, add real-world code examples, or simplify the summary...",
-        )
-        if st.button("Apply Refinement"):
-            if not api_key:
-                st.error("Missing Groq API key.")
-            elif not custom_instruction.strip():
-                st.warning("Enter a refinement instruction first.")
-            else:
-                with st.spinner("Running Stage 5 Refinement with your feedback..."):
-                    try:
+        with st.expander("Reshape Entire Lesson (Stage 5 Refinement)"):
+            restyle_input = st.text_input(
+                "How should I adjust the lesson?",
+                placeholder="e.g., Make every explanation simpler with cricket or cooking analogies",
+            )
+            if st.button("Update Full Lesson"):
+                if api_key and restyle_input.strip():
+                    with st.spinner("Updating your lesson..."):
                         st.session_state["workflow_ctx"] = refine_existing_context(
                             api_key=api_key,
                             model_name=model_name,
                             ctx=ctx,
-                            user_feedback=custom_instruction,
+                            user_feedback=restyle_input,
                         )
                         st.rerun()
-                    except Exception as exc:
-                        st.error(f"Refinement failed: {exc}")
+
+        chat_history: list[dict[str, str]] = st.session_state.setdefault("tutor_chat", [])
+        for msg in chat_history:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+        user_q = st.chat_input("Ask a follow-up question (e.g., 'Explain concept 2 even more simply')...")
+        if user_q:
+            if not api_key:
+                st.error("Missing Groq API key.")
+            else:
+                chat_history.append({"role": "user", "content": user_q})
+                with st.chat_message("user"):
+                    st.markdown(user_q)
+                with st.chat_message("assistant"):
+                    with st.spinner("Thinking..."):
+                        reply = ask_tutor_followup(
+                            api_key=api_key,
+                            model_name=model_name,
+                            ctx=ctx,
+                            chat_history=chat_history[:-1],
+                            question=user_q,
+                        )
+                        st.markdown(reply)
+                        chat_history.append({"role": "assistant", "content": reply})

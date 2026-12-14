@@ -7,31 +7,60 @@ from pydantic import BaseModel, Field
 
 T = TypeVar("T", bound=BaseModel)
 
+EXCLUDED_MODEL_PREFIXES = ("whisper", "meta-llama/llama-prompt-guard")
+
 
 # ==========================================
-# 1. STRUCTURED SCHEMAS (STAGE CONTRACTS)
+# 1. LEARNER-FIRST & PEDAGOGICAL SCHEMAS
 # ==========================================
 
-class LearnerProfile(BaseModel):
-    level: str = Field(description="Beginner, Intermediate, or Advanced")
-    goal: str = Field(description="Exam Prep, Deep Mastery, or Quick Revision")
-    num_flashcards: int
-    num_questions: int
+class StudentProfile(BaseModel):
+    student_name: str = Field(default="Student")
+    background: str = Field(description="e.g., High School, CS Undergrad, Medical Student, Self-Learner")
+    prior_knowledge: str = Field(description="Complete Beginner, Know the Basics, or Intermediate")
+    teaching_style: str = Field(
+        description="Everyday Analogies & Simple English, Step-by-Step Textbook Clarity, or Exam-Focused & Concise"
+    )
+    specific_struggle: str = Field(
+        default="",
+        description="Specific topic or angle the student finds confusing",
+    )
+    goal: str = Field(description="Understand from Scratch, Exam Prep, or Quick Revision")
+    num_flashcards: int = 6
+    num_questions: int = 5
 
 
-class ConceptNode(BaseModel):
-    concept: str
-    importance: str = Field(description="Core, Supporting, or Advanced")
-    misconception_to_avoid: str
+class ConceptLesson(BaseModel):
+    concept_name: str
+    basic_definition: str = Field(
+        description="Clear, jargon-free 1-2 sentence definition a beginner immediately understands"
+    )
+    everyday_analogy: str = Field(
+        description="Relatable real-world analogy that makes the concept click"
+    )
+    step_by_step_explanation: list[str] = Field(
+        description="3-5 logical, numbered steps building from intuition to deeper mechanics"
+    )
+    worked_example: str = Field(
+        description="Concrete example showing the concept in action"
+    )
+    common_mistake: str = Field(
+        description="Typical misconception students have and how to avoid it"
+    )
 
 
 class StudyPlan(BaseModel):
     topic_title: str
+    welcome_note: str = Field(
+        description="Warm 2-sentence note addressing the student by background and setting up the lesson"
+    )
+    big_picture_hook: str = Field(
+        description="Why this topic matters in the real world before diving into definitions"
+    )
     estimated_study_minutes: int
     learning_objectives: list[str]
-    concept_map: list[ConceptNode]
-    pedagogical_strategy: str = Field(
-        description="How explanations and questions should be tailored to the learner profile"
+    concept_sequence: list[str] = Field(
+        description="Ordered list of concepts from foundational to advanced"
     )
 
 
@@ -39,13 +68,15 @@ class Flashcard(BaseModel):
     concept_tag: str
     question: str
     answer: str
-    memory_hook: str = Field(description="Mnemonic, analogy, or quick recall cue")
+    memory_hook: str
 
 
 class StudyContent(BaseModel):
-    executive_summary: str
-    structured_notes_markdown: str = Field(
-        description="Well-organized Markdown notes with headings, bullet points, and examples"
+    concept_lessons: list[ConceptLesson] = Field(
+        description="Progressive lessons following the exact concept_sequence"
+    )
+    quick_summary_table_markdown: str = Field(
+        description="Compact Markdown cheat-sheet table summarizing all key concepts"
     )
     flashcards: list[Flashcard]
 
@@ -55,42 +86,40 @@ class QuizQuestion(BaseModel):
     question: str
     options: list[str] = Field(description="Exactly 4 distinct answer choices")
     correct_answer: str
-    explanation: str
+    explanation: str = Field(description="Explains why the answer is right AND why distractors are wrong")
 
 
 class AssessmentSuite(BaseModel):
     quiz: list[QuizQuestion]
-    open_ended_prompts: list[str] = Field(
-        description="2-3 synthesis questions for self-explanation"
+    self_check_prompts: list[str] = Field(
+        description="2-3 'teach it back in your own words' prompts"
     )
 
 
 class QualityReview(BaseModel):
-    grounding_score: int = Field(description="1-10 score for factual accuracy against source text")
-    calibration_score: int = Field(description="1-10 score for alignment with learner level/goal")
+    clarity_score: int = Field(description="1-10 score for how easy and intuitive the explanations are")
+    grounding_score: int = Field(description="1-10 score for accuracy against source material")
     issues_found: list[str]
-    revision_instructions: str = Field(
-        description="Concrete fixes for the refinement agent to execute"
-    )
+    revision_instructions: str
 
 
 class FinalStudyPack(BaseModel):
     topic_title: str
+    welcome_note: str
+    big_picture_hook: str
     estimated_study_minutes: int
     learning_objectives: list[str]
-    structured_notes_markdown: str
+    concept_lessons: list[ConceptLesson]
+    quick_summary_table_markdown: str
     flashcards: list[Flashcard]
     quiz: list[QuizQuestion]
-    open_ended_prompts: list[str]
-    refinement_changelog: list[str] = Field(
-        description="Summary of improvements made during the refinement stage"
-    )
+    self_check_prompts: list[str]
+    refinement_changelog: list[str]
 
 
 class WorkflowContext(BaseModel):
-    """Shared state object passed across all 5 pipeline stages."""
     source_text: str
-    profile: LearnerProfile
+    profile: StudentProfile
     plan: StudyPlan | None = None
     content: StudyContent | None = None
     assessment: AssessmentSuite | None = None
@@ -101,8 +130,35 @@ class WorkflowContext(BaseModel):
 
 
 # ==========================================
-# 2. RESILIENT GROQ EXECUTION ENGINE
+# 2. GROQ MODEL DISCOVERY & RESILIENT CALLER
 # ==========================================
+
+def fetch_available_groq_models(api_key: str) -> list[str]:
+    """Fetches active chat-capable models from Groq for the user's API key."""
+    client = Groq(api_key=api_key)
+    models_page = client.models.list()
+    model_ids: list[str] = []
+
+    for item in models_page.data:
+        model_id = getattr(item, "id", "")
+        if not model_id:
+            continue
+        lowered = model_id.lower()
+        if any(lowered.startswith(prefix) for prefix in EXCLUDED_MODEL_PREFIXES):
+            continue
+        if "safeguard" in lowered or "orpheus" in lowered or "llama-3.3" in lowered:
+            continue
+        model_ids.append(model_id)
+
+    preferred_order = [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+    ]
+    ordered = [m for m in preferred_order if m in model_ids]
+    remaining = sorted(m for m in model_ids if m not in ordered)
+    return ordered + remaining
+
 
 def call_structured_stage(
     client: Groq,
@@ -110,15 +166,14 @@ def call_structured_stage(
     system_instruction: str,
     prompt: str,
     response_schema: type[T],
-    temperature: float = 0.25,
+    temperature: float = 0.3,
     max_retries: int = 3,
 ) -> T:
-    """Executes a Groq chat completion with JSON mode, schema guidance, retries, and Pydantic validation."""
     last_error: Exception | None = None
     schema_json = json.dumps(response_schema.model_json_schema(), indent=2)
     full_system_prompt = (
         f"{system_instruction}\n\n"
-        f"Return ONLY a single valid JSON object that strictly conforms to this JSON Schema:\n"
+        f"Return ONLY a single valid JSON object matching this exact JSON Schema:\n"
         f"{schema_json}"
     )
 
@@ -135,7 +190,7 @@ def call_structured_stage(
             )
             raw_content = completion.choices[0].message.content if completion.choices else None
             if not raw_content:
-                raise ValueError("Groq returned an empty response.")
+                raise ValueError("Empty response from Groq.")
             return response_schema.model_validate_json(raw_content)
         except Exception as exc:
             last_error = exc
@@ -146,31 +201,38 @@ def call_structured_stage(
 
 
 # ==========================================
-# 3. FIVE-STAGE WORKFLOW DEFINITIONS
+# 3. FIVE-STAGE MENTORSHIP PIPELINE
 # ==========================================
 
 def stage_1_planning(client: Groq, model: str, ctx: WorkflowContext) -> StudyPlan:
     system_msg = (
-        "You are an expert Curriculum Architect. Analyze the source text and design a "
-        "personalized learning blueprint calibrated to the student's level and goal."
+        "You are a warm, perceptive human teacher who gets to know the student BEFORE teaching. "
+        "Design a learning roadmap that starts with the big picture, respects their prior knowledge, "
+        "addresses their specific struggle, and orders concepts from simplest foundation to complex ideas."
     )
     prompt = (
-        f"LEARNER PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
-        f"SOURCE MATERIAL:\n{ctx.source_text}"
+        f"STUDENT PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
+        f"STUDY MATERIAL:\n{ctx.source_text}"
     )
-    return call_structured_stage(client, model, system_msg, prompt, StudyPlan, temperature=0.2)
+    return call_structured_stage(client, model, system_msg, prompt, StudyPlan, temperature=0.25)
 
 
 def stage_2_content_generation(client: Groq, model: str, ctx: WorkflowContext) -> StudyContent:
     assert ctx.plan is not None
     system_msg = (
-        "You are an Instructional Designer. Follow the Curriculum Plan strictly to write "
-        "clear, structured study notes and active-recall flashcards grounded in the source text."
+        "You are an extraordinary mentor and explainer. Never dump dry textbook walls of text. "
+        "For EVERY concept in concept_sequence, teach in this exact progression:\n"
+        "1. Basic Definition (simple, crystal-clear, zero unnecessary jargon)\n"
+        "2. Everyday Analogy (connect to something familiar in real life)\n"
+        "3. Step-by-Step Explanation (build intuition logically step by step)\n"
+        "4. Worked Example (concrete walkthrough)\n"
+        "5. Common Mistake (what traps learners)\n"
+        "Match the student's background, prior knowledge, and preferred teaching style."
     )
     prompt = (
-        f"LEARNER PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
-        f"APPROVED STUDY PLAN:\n{ctx.plan.model_dump_json(indent=2)}\n\n"
-        f"Generate exactly {ctx.profile.num_flashcards} flashcards.\n\n"
+        f"STUDENT PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
+        f"LESSON ROADMAP:\n{ctx.plan.model_dump_json(indent=2)}\n\n"
+        f"Create {ctx.profile.num_flashcards} active-recall flashcards.\n\n"
         f"SOURCE MATERIAL:\n{ctx.source_text}"
     )
     return call_structured_stage(client, model, system_msg, prompt, StudyContent, temperature=0.35)
@@ -179,14 +241,13 @@ def stage_2_content_generation(client: Groq, model: str, ctx: WorkflowContext) -
 def stage_3_assessment(client: Groq, model: str, ctx: WorkflowContext) -> AssessmentSuite:
     assert ctx.plan is not None and ctx.content is not None
     system_msg = (
-        "You are an Assessment Specialist. Create diagnostic multiple-choice questions across "
-        "Bloom's taxonomy levels (Recall, Application, Analysis) and open-ended synthesis prompts. "
-        "Ensure correct_answer matches one of the 4 options verbatim."
+        "You are a supportive tutor creating diagnostic practice questions. "
+        "Test real understanding (Recall, Application, Analysis), not rote memorization. "
+        "Ensure correct_answer matches one of the 4 options verbatim, and explain clearly."
     )
     prompt = (
-        f"LEARNER PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
-        f"STUDY PLAN:\n{ctx.plan.model_dump_json(indent=2)}\n\n"
-        f"GENERATED NOTES:\n{ctx.content.structured_notes_markdown}\n\n"
+        f"STUDENT PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
+        f"LESSONS TAUGHT:\n{ctx.content.model_dump_json(indent=2)}\n\n"
         f"Generate exactly {ctx.profile.num_questions} multiple-choice questions."
     )
     return call_structured_stage(client, model, system_msg, prompt, AssessmentSuite, temperature=0.3)
@@ -195,17 +256,17 @@ def stage_3_assessment(client: Groq, model: str, ctx: WorkflowContext) -> Assess
 def stage_4_review(client: Groq, model: str, ctx: WorkflowContext) -> QualityReview:
     assert ctx.plan is not None and ctx.content is not None and ctx.assessment is not None
     system_msg = (
-        "You are a Strict Academic Quality Reviewer. Audit the generated notes, flashcards, and "
-        "quiz against the original source material. Flag hallucinations, ambiguous quiz distractors, "
-        "or difficulty mismatches."
+        "You are a Master Educator reviewing a lesson before giving it to a student. "
+        "Check if any definition is too robotic or jargon-heavy, if analogies actually make sense, "
+        "and if everything stays faithful to the source material."
     )
     prompt = (
-        f"LEARNER PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
+        f"STUDENT PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
         f"SOURCE MATERIAL:\n{ctx.source_text}\n\n"
-        f"DRAFT CONTENT:\n{ctx.content.model_dump_json(indent=2)}\n\n"
-        f"DRAFT ASSESSMENT:\n{ctx.assessment.model_dump_json(indent=2)}"
+        f"DRAFT LESSONS:\n{ctx.content.model_dump_json(indent=2)}\n\n"
+        f"DRAFT QUIZ:\n{ctx.assessment.model_dump_json(indent=2)}"
     )
-    return call_structured_stage(client, model, system_msg, prompt, QualityReview, temperature=0.1)
+    return call_structured_stage(client, model, system_msg, prompt, QualityReview, temperature=0.15)
 
 
 def stage_5_refinement(
@@ -216,54 +277,53 @@ def stage_5_refinement(
 ) -> FinalStudyPack:
     assert ctx.plan is not None and ctx.content is not None and ctx.assessment is not None
     system_msg = (
-        "You are a Senior Editor & Pedagogical Refiner. Produce the polished, final study pack by "
-        "incorporating all quality review fixes and any explicit learner feedback while preserving "
-        "strict factual fidelity to the source material."
+        "You are the Lead Mentor polishing the final personalized lesson. "
+        "Apply all quality review improvements and any direct request from the student. "
+        "Keep the tone human, clear, encouraging, and structured: Basic Definition -> Analogy -> "
+        "Step-by-Step Explanation -> Worked Example -> Common Mistake."
     )
     review_block = (
         ctx.review.model_dump_json(indent=2)
         if ctx.review is not None
-        else "No automated review available; polish clarity and formatting."
+        else "Polish clarity, warmth, and step-by-step progression."
     )
     feedback_block = user_feedback.strip() if user_feedback else "None"
 
     prompt = (
-        f"STUDY PLAN:\n{ctx.plan.model_dump_json(indent=2)}\n\n"
-        f"DRAFT CONTENT:\n{ctx.content.model_dump_json(indent=2)}\n\n"
-        f"DRAFT ASSESSMENT:\n{ctx.assessment.model_dump_json(indent=2)}\n\n"
-        f"QUALITY REVIEW REPORT:\n{review_block}\n\n"
-        f"ADDITIONAL USER REFINEMENT REQUEST:\n{feedback_block}"
+        f"STUDENT PROFILE:\n{ctx.profile.model_dump_json(indent=2)}\n\n"
+        f"PLAN:\n{ctx.plan.model_dump_json(indent=2)}\n\n"
+        f"CONTENT:\n{ctx.content.model_dump_json(indent=2)}\n\n"
+        f"ASSESSMENT:\n{ctx.assessment.model_dump_json(indent=2)}\n\n"
+        f"REVIEW REPORT:\n{review_block}\n\n"
+        f"STUDENT REQUEST:\n{feedback_block}"
     )
-    return call_structured_stage(client, model, system_msg, prompt, FinalStudyPack, temperature=0.25)
+    return call_structured_stage(client, model, system_msg, prompt, FinalStudyPack, temperature=0.3)
 
 
 def build_fallback_pack(ctx: WorkflowContext) -> FinalStudyPack:
-    """Graceful degradation if Stage 5 fails after Stages 1-3 succeed."""
     assert ctx.plan is not None and ctx.content is not None and ctx.assessment is not None
     return FinalStudyPack(
         topic_title=ctx.plan.topic_title,
+        welcome_note=ctx.plan.welcome_note,
+        big_picture_hook=ctx.plan.big_picture_hook,
         estimated_study_minutes=ctx.plan.estimated_study_minutes,
         learning_objectives=ctx.plan.learning_objectives,
-        structured_notes_markdown=ctx.content.structured_notes_markdown,
+        concept_lessons=ctx.content.concept_lessons,
+        quick_summary_table_markdown=ctx.content.quick_summary_table_markdown,
         flashcards=ctx.content.flashcards,
         quiz=ctx.assessment.quiz,
-        open_ended_prompts=ctx.assessment.open_ended_prompts,
-        refinement_changelog=["Fallback assembled directly from Stages 1–3 outputs."],
+        self_check_prompts=ctx.assessment.self_check_prompts,
+        refinement_changelog=["Assembled directly from Stages 1–3."],
     )
 
-
-# ==========================================
-# 4. WORKFLOW ORCHESTRATOR & EXPORT HELPERS
-# ==========================================
 
 def run_study_pack_workflow(
     api_key: str,
     model_name: str,
     source_text: str,
-    profile: LearnerProfile,
+    profile: StudentProfile,
     on_progress: Callable[[str], None] | None = None,
 ) -> WorkflowContext:
-    """Runs the 5-stage pipeline on Groq and emits progress strings via `on_progress`."""
     client = Groq(api_key=api_key)
     ctx = WorkflowContext(source_text=source_text, profile=profile)
 
@@ -271,37 +331,36 @@ def run_study_pack_workflow(
         if on_progress is not None:
             on_progress(msg)
 
-    notify("🧭 **Stage 1/5 — Planning:** Analyzing concepts & learner calibration...")
+    notify("🧭 **Stage 1/5 — Understanding You & Mapping Concepts...**")
     ctx.plan = stage_1_planning(client, model_name, ctx)
-    ctx.stage_logs.append(f"Stage 1 Complete: Identified {len(ctx.plan.concept_map)} key concepts.")
+    ctx.stage_logs.append(f"Stage 1 Complete: Ordered {len(ctx.plan.concept_sequence)} concepts.")
 
-    notify("📝 **Stage 2/5 — Content Generation:** Writing structured notes & flashcards...")
+    notify("📖 **Stage 2/5 — Crafting Definitions, Analogies & Step-by-Step Lessons...**")
     ctx.content = stage_2_content_generation(client, model_name, ctx)
-    ctx.stage_logs.append(f"Stage 2 Complete: Generated {len(ctx.content.flashcards)} flashcards.")
+    ctx.stage_logs.append(f"Stage 2 Complete: Built {len(ctx.content.concept_lessons)} progressive lessons.")
 
-    notify("🎯 **Stage 3/5 — Assessment:** Designing Bloom-calibrated quiz & prompts...")
+    notify("🎯 **Stage 3/5 — Designing Practice Quiz & Self-Check Prompts...**")
     ctx.assessment = stage_3_assessment(client, model_name, ctx)
     ctx.stage_logs.append(f"Stage 3 Complete: Generated {len(ctx.assessment.quiz)} quiz questions.")
 
-    notify("🔍 **Stage 4/5 — Quality Review:** Auditing factual grounding & difficulty...")
+    notify("🔍 **Stage 4/5 — Checking Clarity & Jargon Level...**")
     try:
         ctx.review = stage_4_review(client, model_name, ctx)
         ctx.stage_logs.append(
-            f"Stage 4 Complete: Grounding {ctx.review.grounding_score}/10, "
-            f"Calibration {ctx.review.calibration_score}/10."
+            f"Stage 4 Complete: Clarity {ctx.review.clarity_score}/10, Grounding {ctx.review.grounding_score}/10."
         )
     except Exception as exc:
         ctx.errors["review"] = str(exc)
-        ctx.stage_logs.append("Stage 4 Warning: Quality critic skipped due to error; proceeding with draft.")
+        ctx.stage_logs.append("Stage 4 Warning: Skipped reviewer step due to transient error.")
 
-    notify("✨ **Stage 5/5 — Refinement:** Polishing final study pack...")
+    notify("✨ **Stage 5/5 — Polishing Your Personalized Study Guide...**")
     try:
         ctx.final_pack = stage_5_refinement(client, model_name, ctx)
-        ctx.stage_logs.append("Stage 5 Complete: Final study pack refined.")
+        ctx.stage_logs.append("Stage 5 Complete: Final guide ready.")
     except Exception as exc:
         ctx.errors["refinement"] = str(exc)
         ctx.final_pack = build_fallback_pack(ctx)
-        ctx.stage_logs.append("Stage 5 Warning: Used fallback assembly from Stages 1–3.")
+        ctx.stage_logs.append("Stage 5 Warning: Used fallback assembly.")
 
     return ctx
 
@@ -312,7 +371,6 @@ def refine_existing_context(
     ctx: WorkflowContext,
     user_feedback: str,
 ) -> WorkflowContext:
-    """Re-runs Stage 5 on an existing WorkflowContext using explicit user instructions."""
     client = Groq(api_key=api_key)
     ctx.final_pack = stage_5_refinement(
         client=client,
@@ -320,23 +378,64 @@ def refine_existing_context(
         ctx=ctx,
         user_feedback=user_feedback,
     )
-    ctx.stage_logs.append(f"Manual Refinement Applied: {user_feedback.strip()}")
+    ctx.stage_logs.append(f"Student Refinement Applied: {user_feedback.strip()}")
     return ctx
+
+
+def ask_tutor_followup(
+    api_key: str,
+    model_name: str,
+    ctx: WorkflowContext,
+    chat_history: list[dict[str, str]],
+    question: str,
+) -> str:
+    """Conversational tutor that remembers the student's profile and generated lesson."""
+    assert ctx.final_pack is not None
+    client = Groq(api_key=api_key)
+    system_prompt = (
+        f"You are {ctx.profile.student_name}'s personal tutor. "
+        f"Background: {ctx.profile.background} | Level: {ctx.profile.prior_knowledge} | "
+        f"Preferred Style: {ctx.profile.teaching_style}.\n"
+        f"Always teach in a human, step-by-step way: start with a simple intuition or definition, "
+        f"give a relatable example, and directly answer their follow-up question based on this lesson:\n\n"
+        f"LESSON CONTEXT:\n{ctx.final_pack.model_dump_json()}"
+    )
+    messages = [{"role": "system", "content": system_prompt}]
+    messages.extend(chat_history[-6:])
+    messages.append({"role": "user", "content": question})
+
+    completion = client.chat.completions.create(
+        model=model_name,
+        messages=messages,
+        temperature=0.4,
+    )
+    return completion.choices[0].message.content or "Could not generate an answer."
 
 
 def export_markdown(pack: FinalStudyPack) -> str:
     lines = [
         f"# {pack.topic_title}",
-        f"*Estimated Study Time: {pack.estimated_study_minutes} mins*",
+        f"*{pack.welcome_note}*",
+        "",
+        f"> **Why This Matters:** {pack.big_picture_hook}",
         "",
         "## Learning Objectives",
         *[f"- {obj}" for obj in pack.learning_objectives],
         "",
-        "## Study Notes",
-        pack.structured_notes_markdown,
-        "",
-        "## Flashcards",
+        "## Step-by-Step Concept Lessons",
     ]
+    for idx, lesson in enumerate(pack.concept_lessons, 1):
+        lines.extend([
+            f"### {idx}. {lesson.concept_name}",
+            f"- **Basic Definition:** {lesson.basic_definition}",
+            f"- **Everyday Analogy:** {lesson.everyday_analogy}",
+            "- **Step-by-Step Explanation:**",
+            *[f"  {s_idx}. {step}" for s_idx, step in enumerate(lesson.step_by_step_explanation, 1)],
+            f"- **Worked Example:** {lesson.worked_example}",
+            f"- **Common Mistake to Avoid:** {lesson.common_mistake}",
+            "",
+        ])
+    lines.extend(["## Quick Cheat-Sheet", pack.quick_summary_table_markdown, "", "## Flashcards"])
     for i, c in enumerate(pack.flashcards, 1):
         lines.extend([
             f"### Card {i} [{c.concept_tag}]",
@@ -351,6 +450,4 @@ def export_markdown(pack: FinalStudyPack) -> str:
         lines.extend([f"- {opt}" for opt in q.options])
         lines.extend([f"- **Correct Answer:** {q.correct_answer}", f"- **Explanation:** {q.explanation}", ""])
 
-    lines.append("## Synthesis Prompts")
-    lines.extend([f"- {p}" for p in pack.open_ended_prompts])
     return "\n".join(lines)
